@@ -294,3 +294,89 @@ security list-smartcards
 | OpenPGP | User PIN | `123456` |
 | OpenPGP | Admin PIN | `12345678` |
 | FIDO2 | PIN | (unset; set on first use) |
+
+---
+
+## 9. Multi-account GitHub with one YubiKey
+
+GitHub treats SSH auth keys as globally unique — the same pubkey can't be added to two accounts. Other YubiKey features have no such restriction.
+
+### Per-feature behavior
+
+| Feature | Multiple accounts? | Notes |
+|---|---|---|
+| WebAuthn 2FA | ✓ | Register the same key on each account |
+| Passkeys | ✓ | One discoverable slot per account (~25 on YubiKey 5) |
+| SSH authentication | ✗ shared key | Pubkey must be unique per account |
+| SSH commit signing | ✓ | Same signing key allowed across accounts |
+| GPG commit signing | ✓ | Same signing key allowed across accounts |
+
+### Option A — FIDO2 SSH keys (recommended)
+
+`application=` lets one physical YubiKey hold independent SSH keys. The string must start with `ssh:`.
+
+```bash
+ssh-keygen -t ed25519-sk -O resident -O application=ssh:github-personal \
+  -f ~/.ssh/id_personal_sk
+
+ssh-keygen -t ed25519-sk -O resident -O application=ssh:github-work \
+  -f ~/.ssh/id_work_sk
+```
+
+`-O resident` stores them on the key so you can recover with `ssh-keygen -K` on a fresh machine.
+
+Add `~/.ssh/id_personal_sk.pub` to your personal account, `id_work_sk.pub` to work. Then:
+
+```ssh-config
+Host github-personal
+    HostName github.com
+    User git
+    IdentityFile ~/.ssh/id_personal_sk
+    IdentitiesOnly yes
+
+Host github-work
+    HostName github.com
+    User git
+    IdentityFile ~/.ssh/id_work_sk
+    IdentitiesOnly yes
+```
+
+Clone with `git@github-personal:me/repo.git` or `git@github-work:org/repo.git`.
+
+### Option B — Distinct PIV slots
+
+If you're already using PIV for macOS login, reuse that infrastructure. Avoid slot `9c` for SSH — its spec-mandated "always" PIN policy means re-entering the PIN per operation. Retired slots `82–95` are a better fit.
+
+```bash
+# Personal — slot 9a (already in use for macOS login)
+# Work — use a retired slot
+ykman piv keys generate 82 --algorithm ECCP256 \
+  --pin-policy ONCE --touch-policy CACHED /tmp/82.pub
+ykman piv certificates generate 82 --subject "CN=github-work" /tmp/82.pub
+```
+
+Extract each pubkey and pin it per host. Save them to disk first, since PKCS#11 keys aren't files:
+
+```bash
+ssh-keygen -D $(brew --prefix)/lib/libykcs11.dylib > ~/.ssh/yk-all.pub
+# Identify which line is which slot by subject CN, then split into per-account .pub files
+```
+
+Then in `~/.ssh/config`:
+```ssh-config
+Host github-personal
+    HostName github.com
+    User git
+    PKCS11Provider /opt/homebrew/lib/libykcs11.dylib
+    IdentityFile ~/.ssh/yk-9a.pub
+    IdentitiesOnly yes
+
+Host github-work
+    HostName github.com
+    User git
+    PKCS11Provider /opt/homebrew/lib/libykcs11.dylib
+    IdentityFile ~/.ssh/yk-82.pub
+    IdentitiesOnly yes
+```
+
+Without `IdentitiesOnly yes` + `IdentityFile`, the SSH client offers every slot on the card — wastes auth attempts and may pick the wrong account.
